@@ -29,6 +29,10 @@ class SearchResult:
 
 class BaseSearchEngine:
     """Clase base para motores de búsqueda"""
+    NON_IMAGE_EXT_RE = re.compile(r'\.(ico)(?:$|\?)')
+    REDIRECT_PARAM_CANDIDATES = (
+        'imgurl', 'mediaurl', 'media_url', 'url', 'u', 'rurl', 'ru', 'image', 'img'
+    )
     
     def __init__(self):
         self.session = requests.Session()
@@ -48,21 +52,23 @@ class BaseSearchEngine:
     def _request(self, method, url, **kwargs):
         """Request con reintentos y backoff para fallos comunes de red/bloqueo"""
         retries = kwargs.pop('retries', 3)
-        backoff = kwargs.pop('backoff', 0.7)
+        retry_delay = kwargs.pop('retry_delay', 0.7)
+        last_response = None
 
         for attempt in range(retries):
             try:
                 response = self.session.request(method=method, url=url, **kwargs)
+                last_response = response
                 if response.status_code in (429, 500, 502, 503, 504):
                     if attempt < retries - 1:
-                        time.sleep(backoff * (attempt + 1))
+                        time.sleep(retry_delay * (attempt + 1))
                         continue
                 return response
             except requests.RequestException:
                 if attempt < retries - 1:
-                    time.sleep(backoff * (attempt + 1))
+                    time.sleep(retry_delay * (attempt + 1))
                     continue
-        return None
+        return last_response
         
     def _extract_image_info(self, url):
         """Extrae información de la imagen desde la URL"""
@@ -103,14 +109,13 @@ class BaseSearchEngine:
         parsed = urlparse(url)
         query = parse_qs(parsed.query)
 
-        candidates = [
-            'imgurl', 'mediaurl', 'media_url', 'url', 'u', 'rurl', 'ru', 'image', 'img'
-        ]
-        for key in candidates:
+        # La prioridad está dada por el orden del tuple (de más común a menos común).
+        for key in self.REDIRECT_PARAM_CANDIDATES:
             value = query.get(key)
             if value:
                 candidate = unquote(value[0])
-                if candidate.startswith('http'):
+                parsed_candidate = urlparse(candidate)
+                if parsed_candidate.scheme in ('http', 'https'):
                     return candidate
 
         return url
@@ -125,7 +130,7 @@ class BaseSearchEngine:
         blocked_domains = [
             'doubleclick.net', 'googleadservices.com',
             'facebook.com', 'fbcdn.net',
-            'adservice.google.', 'adnxs.com',
+            'adservice.google', 'adnxs.com',
         ]
 
         url_lower = normalized.lower()
@@ -133,7 +138,7 @@ class BaseSearchEngine:
             if domain in url_lower:
                 return False
 
-        if re.search(r'\.(svg|ico)(?:$|\?)', url_lower):
+        if self.NON_IMAGE_EXT_RE.search(url_lower):
             return False
 
         return True
