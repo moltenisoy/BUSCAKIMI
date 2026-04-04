@@ -11,7 +11,7 @@ import re
 import json
 import urllib.parse
 from bs4 import BeautifulSoup
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse, parse_qs, unquote
 
 
 class SearchResult:
@@ -44,6 +44,25 @@ class BaseSearchEngine:
     def search(self, keywords, num_results=50):
         """Método a implementar en cada motor"""
         raise NotImplementedError
+
+    def _request(self, method, url, **kwargs):
+        """Request con reintentos y backoff para fallos comunes de red/bloqueo"""
+        retries = kwargs.pop('retries', 3)
+        backoff = kwargs.pop('backoff', 0.7)
+
+        for attempt in range(retries):
+            try:
+                response = self.session.request(method=method, url=url, **kwargs)
+                if response.status_code in (429, 500, 502, 503, 504):
+                    if attempt < retries - 1:
+                        time.sleep(backoff * (attempt + 1))
+                        continue
+                return response
+            except requests.RequestException:
+                if attempt < retries - 1:
+                    time.sleep(backoff * (attempt + 1))
+                    continue
+        return None
         
     def _extract_image_info(self, url):
         """Extrae información de la imagen desde la URL"""
@@ -70,29 +89,70 @@ class BaseSearchEngine:
                     
         return width, height
         
+    def _normalize_image_url(self, url):
+        """Normaliza URLs de imagen (incluye extracción desde parámetros de redirección)"""
+        if not url:
+            return None
+
+        if url.startswith('//'):
+            url = 'https:' + url
+
+        if not url.startswith('http'):
+            return None
+
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+
+        candidates = [
+            'imgurl', 'mediaurl', 'media_url', 'url', 'u', 'rurl', 'ru', 'image', 'img'
+        ]
+        for key in candidates:
+            value = query.get(key)
+            if value:
+                candidate = unquote(value[0])
+                if candidate.startswith('http'):
+                    return candidate
+
+        return url
+
     def _is_valid_image_url(self, url):
         """Verifica si la URL parece ser una imagen válida"""
-        if not url or not url.startswith('http'):
+        normalized = self._normalize_image_url(url)
+        if not normalized:
             return False
-            
-        # Evitar URLs de tracking y dominios problemáticos
+
+        # Evitar URLs de tracking y ad-serving
         blocked_domains = [
-            'google.com', 'googleapis.com', 'gstatic.com',
-            'bing.com', 'microsoft.com',
-            'yandex.ru', 'yandex.net',
-            'duckduckgo.com',
-            'brave.com',
-            'startpage.com',
             'doubleclick.net', 'googleadservices.com',
             'facebook.com', 'fbcdn.net',
+            'adservice.google.', 'adnxs.com',
         ]
-        
-        url_lower = url.lower()
+
+        url_lower = normalized.lower()
         for domain in blocked_domains:
             if domain in url_lower:
                 return False
-                
+
+        if re.search(r'\.(svg|ico)(?:$|\?)', url_lower):
+            return False
+
         return True
+
+    def _build_result(self, url, source, width=None, height=None, title=None):
+        """Construye un SearchResult normalizado o None si la URL no es utilizable"""
+        normalized = self._normalize_image_url(url)
+        if not self._is_valid_image_url(normalized):
+            return None
+        return SearchResult(normalized, source, width, height, title)
+
+    def _append_unique(self, results, seen, result):
+        """Añade resultado único por URL"""
+        if not result:
+            return
+        if result.url in seen:
+            return
+        seen.add(result.url)
+        results.append(result)
 
 
 class GoogleSearchEngine(BaseSearchEngine):
@@ -101,6 +161,7 @@ class GoogleSearchEngine(BaseSearchEngine):
     def search(self, keywords, num_results=50):
         """Busca imágenes en Google"""
         results = []
+        seen = set()
         
         try:
             query = quote_plus(keywords)
@@ -118,8 +179,7 @@ class GoogleSearchEngine(BaseSearchEngine):
                     new_results = strategy()
                     if new_results:
                         for r in new_results:
-                            if r.url not in [x.url for x in results]:
-                                results.append(r)
+                            self._append_unique(results, seen, r)
                         if len(results) >= num_results:
                             break
                 except Exception:
@@ -137,12 +197,13 @@ class GoogleSearchEngine(BaseSearchEngine):
     def _search_google_scrape(self, query, num_results):
         """Scrapea la página de resultados de Google"""
         results = []
+        seen = set()
         
         try:
-            url = f"https://www.google.com/search?q={query}&tbm=isch&hl=en"
-            response = self.session.get(url, timeout=15)
+            url = f"https://www.google.com/search?q={query}&tbm=isch&hl=en&safe=off"
+            response = self._request('GET', url, timeout=15)
             
-            if response.status_code != 200:
+            if not response or response.status_code != 200:
                 return results
                 
             soup = BeautifulSoup(response.text, 'html.parser')
@@ -160,14 +221,14 @@ class GoogleSearchEngine(BaseSearchEngine):
                     for pattern in patterns:
                         matches = re.findall(pattern, script.string, re.IGNORECASE)
                         for match in matches:
-                            if self._is_valid_image_url(match):
-                                width, height = self._extract_image_info(match)
-                                results.append(SearchResult(match, 'Google', width, height))
+                            width, height = self._extract_image_info(match)
+                            result = self._build_result(match, 'Google', width, height)
+                            self._append_unique(results, seen, result)
                                 
             # Buscar en imágenes
             for img in soup.find_all('img'):
                 src = img.get('data-src') or img.get('src')
-                if src and self._is_valid_image_url(src):
+                if src:
                     width = img.get('width')
                     height = img.get('height')
                     try:
@@ -175,7 +236,8 @@ class GoogleSearchEngine(BaseSearchEngine):
                         height = int(height) if height else None
                     except:
                         width, height = None, None
-                    results.append(SearchResult(src, 'Google', width, height))
+                    result = self._build_result(src, 'Google', width, height)
+                    self._append_unique(results, seen, result)
                     
         except Exception:
             pass
@@ -185,21 +247,22 @@ class GoogleSearchEngine(BaseSearchEngine):
     def _search_google_ajax(self, query, num_results):
         """Intenta buscar usando técnicas alternativas"""
         results = []
+        seen = set()
         
         try:
-            url = f"https://www.google.com/search?q={query}&tbm=isch&tbs=imgo:1"
-            response = self.session.get(url, timeout=15)
+            url = f"https://www.google.com/search?q={query}&tbm=isch&tbs=imgo:1&safe=off"
+            response = self._request('GET', url, timeout=15)
             
-            if response.status_code != 200:
+            if not response or response.status_code != 200:
                 return results
                 
             # Buscar URLs en el HTML
             matches = re.findall(r'(https?://[^\s<>"\']+\.(?:jpg|jpeg|png|gif|webp|bmp))', 
                                 response.text, re.IGNORECASE)
             for match in matches:
-                if self._is_valid_image_url(match) and match not in [r.url for r in results]:
-                    width, height = self._extract_image_info(match)
-                    results.append(SearchResult(match, 'Google', width, height))
+                width, height = self._extract_image_info(match)
+                result = self._build_result(match, 'Google', width, height)
+                self._append_unique(results, seen, result)
                     
         except Exception:
             pass
@@ -213,6 +276,7 @@ class BingSearchEngine(BaseSearchEngine):
     def search(self, keywords, num_results=50):
         """Busca imágenes en Bing"""
         results = []
+        seen = set()
         
         try:
             query = quote_plus(keywords)
@@ -220,11 +284,11 @@ class BingSearchEngine(BaseSearchEngine):
             offset = 0
             while len(results) < num_results and offset < num_results * 3:
                 try:
-                    url = f"https://www.bing.com/images/search?q={query}&first={offset}"
+                    url = f"https://www.bing.com/images/search?q={query}&first={offset}&adlt=off"
                     
-                    response = self.session.get(url, timeout=15)
+                    response = self._request('GET', url, timeout=15)
                     
-                    if response.status_code != 200:
+                    if not response or response.status_code != 200:
                         break
                         
                     soup = BeautifulSoup(response.text, 'html.parser')
@@ -238,24 +302,23 @@ class BingSearchEngine(BaseSearchEngine):
                             elif src.startswith('/'):
                                 src = 'https://www.bing.com' + src
                                 
-                            if self._is_valid_image_url(src):
-                                if src not in [r.url for r in results]:
-                                    width = img.get('width')
-                                    height = img.get('height')
-                                    try:
-                                        width = int(width) if width else None
-                                        height = int(height) if height else None
-                                    except:
-                                        width, height = None, None
-                                    results.append(SearchResult(src, 'Bing', width, height))
+                            width = img.get('width')
+                            height = img.get('height')
+                            try:
+                                width = int(width) if width else None
+                                height = int(height) if height else None
+                            except:
+                                width, height = None, None
+                            result = self._build_result(src, 'Bing', width, height)
+                            self._append_unique(results, seen, result)
                                     
                     # Buscar en murl (meta URL)
                     murl_pattern = re.compile(r'murl":"(https?://[^"]+)"')
                     matches = murl_pattern.findall(response.text)
                     for match in matches:
-                        if self._is_valid_image_url(match) and match not in [r.url for r in results]:
-                            width, height = self._extract_image_info(match)
-                            results.append(SearchResult(match, 'Bing', width, height))
+                        width, height = self._extract_image_info(match)
+                        result = self._build_result(match, 'Bing', width, height)
+                        self._append_unique(results, seen, result)
                             
                     offset += 35
                     time.sleep(0.3)
@@ -275,13 +338,14 @@ class YandexSearchEngine(BaseSearchEngine):
     def search(self, keywords, num_results=50):
         """Busca imágenes en Yandex"""
         results = []
+        seen = set()
         
         try:
             query = quote_plus(keywords)
             
             # Visitar página principal primero
             try:
-                self.session.get('https://yandex.com/images/', timeout=10)
+                self._request('GET', 'https://yandex.com/images/', timeout=10)
             except:
                 pass
                 
@@ -290,11 +354,11 @@ class YandexSearchEngine(BaseSearchEngine):
             
             while len(results) < num_results and pages < max_pages:
                 try:
-                    url = f"https://yandex.com/images/search?text={query}&p={pages}"
+                    url = f"https://yandex.com/images/search?text={query}&p={pages}&family=no"
                     
-                    response = self.session.get(url, timeout=15)
+                    response = self._request('GET', url, timeout=15)
                     
-                    if response.status_code != 200:
+                    if not response or response.status_code != 200:
                         break
                         
                     soup = BeautifulSoup(response.text, 'html.parser')
@@ -308,9 +372,9 @@ class YandexSearchEngine(BaseSearchEngine):
                                 script.string, re.IGNORECASE
                             )
                             for match in matches:
-                                if self._is_valid_image_url(match) and match not in [r.url for r in results]:
-                                    width, height = self._extract_image_info(match)
-                                    results.append(SearchResult(match, 'Yandex', width, height))
+                                width, height = self._extract_image_info(match)
+                                result = self._build_result(match, 'Yandex', width, height)
+                                self._append_unique(results, seen, result)
                                     
                     # Buscar imágenes
                     for img in soup.find_all('img'):
@@ -321,9 +385,9 @@ class YandexSearchEngine(BaseSearchEngine):
                             elif src.startswith('/'):
                                 src = 'https://yandex.com' + src
                                 
-                            if self._is_valid_image_url(src) and src not in [r.url for r in results]:
-                                width, height = self._extract_image_info(src)
-                                results.append(SearchResult(src, 'Yandex', width, height))
+                            width, height = self._extract_image_info(src)
+                            result = self._build_result(src, 'Yandex', width, height)
+                            self._append_unique(results, seen, result)
                                 
                     pages += 1
                     time.sleep(0.3)
@@ -343,6 +407,7 @@ class DuckDuckGoSearchEngine(BaseSearchEngine):
     def search(self, keywords, num_results=50):
         """Busca imágenes en DuckDuckGo"""
         results = []
+        seen = set()
         
         try:
             # Obtener token
@@ -354,11 +419,11 @@ class DuckDuckGoSearchEngine(BaseSearchEngine):
             offset = 0
             while len(results) < num_results and offset < num_results * 2:
                 try:
-                    url = f"https://duckduckgo.com/i.js?q={quote_plus(keywords)}&o=json&s={offset}&vqd={token}"
+                    url = f"https://duckduckgo.com/i.js?q={quote_plus(keywords)}&o=json&s={offset}&vqd={token}&kp=-2"
                     
-                    response = self.session.get(url, timeout=15)
+                    response = self._request('GET', url, timeout=15)
                     
-                    if response.status_code != 200:
+                    if not response or response.status_code != 200:
                         break
                         
                     data = response.json()
@@ -366,12 +431,12 @@ class DuckDuckGoSearchEngine(BaseSearchEngine):
                     if 'results' in data:
                         for item in data['results']:
                             image_url = item.get('image')
-                            if image_url and self._is_valid_image_url(image_url):
-                                if image_url not in [r.url for r in results]:
-                                    width = item.get('width')
-                                    height = item.get('height')
-                                    title = item.get('title')
-                                    results.append(SearchResult(image_url, 'DuckDuckGo', width, height, title))
+                            if image_url:
+                                width = item.get('width')
+                                height = item.get('height')
+                                title = item.get('title')
+                                result = self._build_result(image_url, 'DuckDuckGo', width, height, title)
+                                self._append_unique(results, seen, result)
                                     
                     if len(data.get('results', [])) == 0:
                         break
@@ -391,7 +456,9 @@ class DuckDuckGoSearchEngine(BaseSearchEngine):
         """Obtiene el token de DuckDuckGo"""
         try:
             url = f"https://duckduckgo.com/?q={quote_plus(keywords)}&iax=images&ia=images"
-            response = self.session.get(url, timeout=15)
+            response = self._request('GET', url, timeout=15)
+            if not response:
+                return None
             
             match = re.search(r'vqd=([\d-]+)', response.text)
             if match:
@@ -413,6 +480,7 @@ class BraveSearchEngine(BaseSearchEngine):
     def search(self, keywords, num_results=50):
         """Busca imágenes en Brave"""
         results = []
+        seen = set()
         
         try:
             query = quote_plus(keywords)
@@ -423,11 +491,11 @@ class BraveSearchEngine(BaseSearchEngine):
             
             while len(results) < num_results and attempts < max_attempts:
                 try:
-                    url = f"https://search.brave.com/images?q={query}&offset={offset}"
+                    url = f"https://search.brave.com/images?q={query}&offset={offset}&safesearch=off"
                     
-                    response = self.session.get(url, timeout=15)
+                    response = self._request('GET', url, timeout=15)
                     
-                    if response.status_code != 200:
+                    if not response or response.status_code != 200:
                         break
                         
                     soup = BeautifulSoup(response.text, 'html.parser')
@@ -435,16 +503,16 @@ class BraveSearchEngine(BaseSearchEngine):
                     # Buscar imágenes
                     for img in soup.find_all('img'):
                         src = img.get('src') or img.get('data-src')
-                        if src and self._is_valid_image_url(src):
-                            if src not in [r.url for r in results]:
-                                width = img.get('width')
-                                height = img.get('height')
-                                try:
-                                    width = int(width) if width else None
-                                    height = int(height) if height else None
-                                except:
-                                    width, height = None, None
-                                results.append(SearchResult(src, 'Brave', width, height))
+                        if src:
+                            width = img.get('width')
+                            height = img.get('height')
+                            try:
+                                width = int(width) if width else None
+                                height = int(height) if height else None
+                            except:
+                                width, height = None, None
+                            result = self._build_result(src, 'Brave', width, height)
+                            self._append_unique(results, seen, result)
                                 
                     # Buscar en scripts
                     scripts = soup.find_all('script')
@@ -455,9 +523,9 @@ class BraveSearchEngine(BaseSearchEngine):
                                 script.string, re.IGNORECASE
                             )
                             for match in matches:
-                                if self._is_valid_image_url(match) and match not in [r.url for r in results]:
-                                    width, height = self._extract_image_info(match)
-                                    results.append(SearchResult(match, 'Brave', width, height))
+                                width, height = self._extract_image_info(match)
+                                result = self._build_result(match, 'Brave', width, height)
+                                self._append_unique(results, seen, result)
                                     
                     offset += 50
                     attempts += 1
@@ -478,6 +546,7 @@ class StartpageSearchEngine(BaseSearchEngine):
     def search(self, keywords, num_results=50):
         """Busca imágenes en Startpage"""
         results = []
+        seen = set()
         
         try:
             query = quote_plus(keywords)
@@ -490,7 +559,7 @@ class StartpageSearchEngine(BaseSearchEngine):
                 try:
                     # Obtener cookies primero
                     try:
-                        self.session.get('https://www.startpage.com/', timeout=10)
+                        self._request('GET', 'https://www.startpage.com/', timeout=10)
                     except:
                         pass
                         
@@ -499,7 +568,8 @@ class StartpageSearchEngine(BaseSearchEngine):
                         'query': keywords,
                         'cat': 'pics',
                         'pl': 'opensearch',
-                        'offset': offset
+                        'offset': offset,
+                        'safeSearch': 'off'
                     }
                     
                     headers = {
@@ -507,9 +577,9 @@ class StartpageSearchEngine(BaseSearchEngine):
                         'Content-Type': 'application/x-www-form-urlencoded'
                     }
                     
-                    response = self.session.post(search_url, data=data, headers=headers, timeout=15)
+                    response = self._request('POST', search_url, data=data, headers=headers, timeout=15)
                     
-                    if response.status_code != 200:
+                    if not response or response.status_code != 200:
                         break
                         
                     soup = BeautifulSoup(response.text, 'html.parser')
@@ -523,15 +593,15 @@ class StartpageSearchEngine(BaseSearchEngine):
                             elif src.startswith('/'):
                                 src = 'https://www.startpage.com' + src
                                 
-                            if self._is_valid_image_url(src) and src not in [r.url for r in results]:
-                                width = img.get('width')
-                                height = img.get('height')
-                                try:
-                                    width = int(width) if width else None
-                                    height = int(height) if height else None
-                                except:
-                                    width, height = None, None
-                                results.append(SearchResult(src, 'Startpage', width, height))
+                            width = img.get('width')
+                            height = img.get('height')
+                            try:
+                                width = int(width) if width else None
+                                height = int(height) if height else None
+                            except:
+                                width, height = None, None
+                            result = self._build_result(src, 'Startpage', width, height)
+                            self._append_unique(results, seen, result)
                                 
                     # Buscar URLs en links externos
                     for a in soup.find_all('a', href=True):
@@ -540,9 +610,9 @@ class StartpageSearchEngine(BaseSearchEngine):
                             match = re.search(r'u=([^&]+)', href)
                             if match:
                                 real_url = urllib.parse.unquote(match.group(1))
-                                if self._is_valid_image_url(real_url) and real_url not in [r.url for r in results]:
-                                    width, height = self._extract_image_info(real_url)
-                                    results.append(SearchResult(real_url, 'Startpage', width, height))
+                                width, height = self._extract_image_info(real_url)
+                                result = self._build_result(real_url, 'Startpage', width, height)
+                                self._append_unique(results, seen, result)
                                     
                     offset += 20
                     attempts += 1
